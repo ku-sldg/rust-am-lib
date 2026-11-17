@@ -934,7 +934,10 @@ pub fn handle_appraisal_body(body: fn(ASP_RawEv, ASP_ARGS) -> Result<Result<()>>
             }
             Err(reason) => {
                 // This is not a FAILURE, but rather an APPRAISAL that ended in a negative result.
-                let response = successfulASPRunResponse(RawEv::RawEv(vec![reason.to_string()]));
+                // The reason travels as a RawEv value, so it must be base64 like every other
+                // RawEv entry: any ASP that later consumes this evidence (e.g. a SIG over the
+                // appraisal results) decodes RawEv with rawev_to_vec and would otherwise fail.
+                let response = successfulASPRunResponse(vec_to_rawev(vec![reason.to_string().into_bytes()]));
                 let resp_json = serde_json::to_string(&response).unwrap_or_else(|error| {
                     respond_with_failure(format!("Failed to json.encode response: {error:?}"));
                 });
