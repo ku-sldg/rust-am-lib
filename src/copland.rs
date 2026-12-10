@@ -108,6 +108,8 @@ pub enum Term {
     lseq(Box<Term>, Box<Term>),
     bseq(EvPath, Box<Term>, Box<Term>),
     bpar(EvPath, Box<Term>, Box<Term>),
+    /// Run with provenance; the CVM elaborates it away at intake (`prov::prov_elab`).
+    prov(Box<Term>),
 }
 
 type RawEvT = Vec<String>;
@@ -169,6 +171,9 @@ fn splitEv_T_r(sp: EvPath, e: EvidenceT) -> EvidenceT {
 }
 
 pub fn eval(p: Plc, e: EvidenceT, t: Term) -> Result<EvidenceT> {
+    if let Term::prov(_) = t {
+        return eval(p, e, prov::prov_elab(t));
+    }
     match t {
         Term::asp(a) => eval_asp(a, p.clone(), e),
         Term::att(q, t1) => eval(q, e, *t1),
@@ -186,6 +191,7 @@ pub fn eval(p: Plc, e: EvidenceT, t: Term) -> Result<EvidenceT> {
             let e2 = eval(p.clone(), splitEv_T_r(s, e), *t2)?;
             Ok(EvidenceT::split_evt(Box::new(e1), Box::new(e2)))
         }
+        Term::prov(_) => unreachable!("handled above"),
     }
 }
 
@@ -253,6 +259,7 @@ pub fn add_provisioning_args(t: Term) -> Term {
             Box::new(add_provisioning_args(*t1)),
             Box::new(add_provisioning_args(*t2)),
         ),
+        Term::prov(t1) => Term::prov(Box::new(add_provisioning_args(*t1))),
     }
 }
 
@@ -379,6 +386,9 @@ pub fn add_golden_evidence_provisioning_args(
                 p, init_et, t_golden, et_ctxt, *t2,
             )),
         ),
+        Term::prov(t1) => Term::prov(Box::new(add_golden_evidence_provisioning_args(
+            p, init_et, t_golden, et_ctxt, *t1,
+        ))),
     }
 }
 
@@ -903,6 +913,8 @@ pub fn term_add_args(t: Term, args: Value) -> Term {
 
             Term::bpar(sp, Box::new(t1), Box::new(t2))
         }
+
+        Term::prov(t1) => Term::prov(Box::new(term_add_args(*t1, args))),
     }
 }
 
@@ -966,5 +978,210 @@ pub fn handle_body(body: fn(ASP_RawEv, ASP_ARGS) -> Result<ASP_RawEv>) -> ! {
         Err(reason) => {
             respond_with_failure(reason.to_string());
         }
+    }
+}
+
+/// The provenance block (cvm/docs/prov_design.md; copland-spec `Prov_Elab.v`
+/// and `Built_In_Params.v`, which this mirrors). `prov t` elaborates to the
+/// executor measurements followed by `t` with every dispatched ASP `a`
+/// replaced by `(meas a) < a`.
+pub mod prov {
+    use super::*;
+
+    pub const SELF_ASPID: &str = "prov:self";
+    pub const VERSION_ASPID: &str = "prov:version";
+    pub const INPUT_ASPID: &str = "prov:input";
+    pub const ASP_ASPID: &str = "prov:asp";
+    pub const PREFIX: &str = "prov:";
+    pub const INPUT_KEY: &str = "input";
+    pub const ASP_KEY: &str = "asp";
+    /// In execution order.
+    pub const INPUTS: [&str; 4] = ["manifest", "session", "term", "evidence"];
+    pub const APPR_ASPID: &str = "goldenbytes_appr";
+    const SIG_ASPID: &str = "sig";
+    const HSH_ASPID: &str = "hsh";
+    const ENC_ASPID: &str = "enc";
+
+    pub fn is_prov_asp(id: &str) -> bool {
+        id.starts_with(PREFIX)
+    }
+
+    fn params(id: &str, args: Value) -> ASP_PARAMS {
+        ASP_PARAMS { ASP_ID: id.to_string(), ASP_ARGS: args }
+    }
+
+    /// The measurement of the binary behind ASP id `target`.
+    pub fn asp_params(target: &str) -> ASP_PARAMS {
+        params(ASP_ASPID, json!({ ASP_KEY: target }))
+    }
+
+    /// The executor measurements, in execution order.
+    pub fn stack_slots() -> Vec<ASP_PARAMS> {
+        let mut v = vec![params(SELF_ASPID, json!({})), params(VERSION_ASPID, json!({}))];
+        v.extend(INPUTS.iter().map(|w| params(INPUT_ASPID, json!({ INPUT_KEY: w }))));
+        v
+    }
+
+    /// The id the dispatcher resolves for `a`, if it dispatches at all.
+    pub fn dispatch_id(a: &ASP) -> Option<String> {
+        match a {
+            ASP::ASPC(ps) => Some(ps.ASP_ID.clone()),
+            ASP::SIG => Some(SIG_ASPID.to_string()),
+            ASP::HSH => Some(HSH_ASPID.to_string()),
+            ASP::ENC(_) => Some(ENC_ASPID.to_string()),
+            ASP::NULL | ASP::CPY | ASP::APPR => None,
+        }
+    }
+
+    pub fn meas(target: &str) -> Term {
+        Term::asp(ASP::ASPC(asp_params(target)))
+    }
+
+    /// Applied to prov-free terms only (see `prov_elab`).
+    pub fn measure(t: Term) -> Term {
+        match t {
+            Term::asp(a) => match dispatch_id(&a) {
+                Some(id) => Term::bseq(EvPath::right_path, Box::new(meas(&id)), Box::new(Term::asp(a))),
+                None => Term::asp(a),
+            },
+            Term::att(q, t1) => Term::att(q, Box::new(measure(*t1))),
+            Term::lseq(t1, t2) => Term::lseq(Box::new(measure(*t1)), Box::new(measure(*t2))),
+            Term::bseq(sp, t1, t2) => Term::bseq(sp, Box::new(measure(*t1)), Box::new(measure(*t2))),
+            Term::bpar(sp, t1, t2) => Term::bpar(sp, Box::new(measure(*t1)), Box::new(measure(*t2))),
+            Term::prov(t1) => measure(*t1),
+        }
+    }
+
+    pub fn is_prov_free(t: &Term) -> bool {
+        match t {
+            Term::asp(_) => true,
+            Term::att(_, t1) => is_prov_free(t1),
+            Term::lseq(t1, t2) | Term::bseq(_, t1, t2) | Term::bpar(_, t1, t2) => {
+                is_prov_free(t1) && is_prov_free(t2)
+            }
+            Term::prov(_) => false,
+        }
+    }
+
+    /// Nested blocks collapse into the outermost one.
+    pub fn strip_prov(t: Term) -> Term {
+        match t {
+            Term::asp(a) => Term::asp(a),
+            Term::att(q, t1) => Term::att(q, Box::new(strip_prov(*t1))),
+            Term::lseq(t1, t2) => Term::lseq(Box::new(strip_prov(*t1)), Box::new(strip_prov(*t2))),
+            Term::bseq(sp, t1, t2) => Term::bseq(sp, Box::new(strip_prov(*t1)), Box::new(strip_prov(*t2))),
+            Term::bpar(sp, t1, t2) => Term::bpar(sp, Box::new(strip_prov(*t1)), Box::new(strip_prov(*t2))),
+            Term::prov(t1) => strip_prov(*t1),
+        }
+    }
+
+    pub fn stack_then(t: Term) -> Term {
+        stack_slots().into_iter().rev().fold(t, |acc, ps| {
+            Term::lseq(Box::new(Term::asp(ASP::ASPC(ps))), Box::new(acc))
+        })
+    }
+
+    pub fn prov_elab(t: Term) -> Term {
+        match t {
+            Term::asp(a) => Term::asp(a),
+            Term::att(q, t1) => Term::att(q, Box::new(prov_elab(*t1))),
+            Term::lseq(t1, t2) => Term::lseq(Box::new(prov_elab(*t1)), Box::new(prov_elab(*t2))),
+            Term::bseq(sp, t1, t2) => Term::bseq(sp, Box::new(prov_elab(*t1)), Box::new(prov_elab(*t2))),
+            Term::bpar(sp, t1, t2) => Term::bpar(sp, Box::new(prov_elab(*t1)), Box::new(prov_elab(*t2))),
+            Term::prov(t1) => stack_then(measure(strip_prov(*t1))),
+        }
+    }
+
+    /// The context fragment the CVM merges into every session: EXTEND 1,
+    /// no input, judged by `goldenbytes_appr`.
+    pub fn builtin_context() -> GlobalContext {
+        let sig = EvSig {
+            ev_comb_sig: EvCombSig::EXTEND { body: 1, ev_in_sig: EvInSig::NONE },
+            attrs: vec![],
+        };
+        let ids = [SELF_ASPID, VERSION_ASPID, INPUT_ASPID, ASP_ASPID];
+        GlobalContext {
+            ASP_Types: ids.iter().map(|i| (i.to_string(), sig.clone())).collect(),
+            ASP_Comps: ids.iter().map(|i| (i.to_string(), APPR_ASPID.to_string())).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod prov_tests {
+    use super::prov::*;
+    use super::*;
+
+    fn hashfile() -> Term {
+        Term::asp(ASP::ASPC(ASP_PARAMS { ASP_ID: "hashfile".into(), ASP_ARGS: json!({}) }))
+    }
+
+    fn pair(id: &str, a: Term) -> Term {
+        Term::bseq(EvPath::right_path, Box::new(meas(id)), Box::new(a))
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let t = Term::prov(Box::new(hashfile()));
+        let js = serde_json::to_value(&t).unwrap();
+        assert_eq!(js["TERM_CONSTRUCTOR"], "prov");
+        assert_eq!(js["TERM_BODY"]["TERM_CONSTRUCTOR"], "asp");
+        let back: Term = serde_json::from_value(js).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&t).unwrap());
+    }
+
+    #[test]
+    fn elab_hashfile_sig() {
+        // Prov_Elab.v, Testing.elab_hashfile_sig
+        let t = Term::prov(Box::new(Term::lseq(Box::new(hashfile()), Box::new(Term::asp(ASP::SIG)))));
+        let want = stack_then(Term::lseq(
+            Box::new(pair("hashfile", hashfile())),
+            Box::new(pair("sig", Term::asp(ASP::SIG))),
+        ));
+        let got = prov_elab(t);
+        assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&want).unwrap());
+        assert!(is_prov_free(&got));
+        // seven lseq levels: six stack slots then the body
+        let js = serde_json::to_value(&got).unwrap();
+        assert_eq!(js["TERM_BODY"][0]["TERM_BODY"]["ASP_BODY"]["ASP_ID"], "prov:self");
+    }
+
+    #[test]
+    fn nested_collapse_and_unmeasured() {
+        // Prov_Elab.v, Testing.elab_nested
+        let inner = Term::lseq(Box::new(Term::asp(ASP::APPR)), Box::new(Term::asp(ASP::NULL)));
+        let t = Term::lseq(
+            Box::new(Term::prov(Box::new(Term::prov(Box::new(inner.clone()))))),
+            Box::new(Term::asp(ASP::SIG)),
+        );
+        let want = Term::lseq(Box::new(stack_then(inner)), Box::new(Term::asp(ASP::SIG)));
+        assert_eq!(
+            serde_json::to_value(prov_elab(t)).unwrap(),
+            serde_json::to_value(&want).unwrap()
+        );
+    }
+
+    #[test]
+    fn identity_and_idempotence() {
+        let t = Term::att("q".into(), Box::new(Term::prov(Box::new(Term::asp(ASP::HSH)))));
+        let once = prov_elab(t.clone());
+        assert!(is_prov_free(&once));
+        let twice = prov_elab(once.clone());
+        assert_eq!(serde_json::to_value(&once).unwrap(), serde_json::to_value(&twice).unwrap());
+        let plain = Term::lseq(Box::new(hashfile()), Box::new(Term::asp(ASP::SIG)));
+        assert_eq!(
+            serde_json::to_value(prov_elab(plain.clone())).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn eval_of_written_term_is_eval_of_elaboration() {
+        let t = Term::prov(Box::new(hashfile()));
+        let a = eval("p".into(), EvidenceT::mt_evt, t.clone()).unwrap();
+        let b = eval("p".into(), EvidenceT::mt_evt, prov_elab(t)).unwrap();
+        assert_eq!(serde_json::to_value(&a).unwrap(), serde_json::to_value(&b).unwrap());
+        // outermost: split (meas, hashfile) over the six stack events
+        assert_eq!(serde_json::to_value(&a).unwrap()["EvidenceT_CONSTRUCTOR"], "split_evt");
     }
 }
